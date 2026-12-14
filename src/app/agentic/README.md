@@ -54,10 +54,22 @@ and inspection. `GET /api/v1/agent/runs?limit=25` lists recent run summaries.
 
 The goal planner chooses `fill`, `create`, `extract`, `inspect`, or `other`.
 Fillo applies that choice as a workflow branch. Unclear or unsupported goals
-return a clarification instead of running tools. For supported goals, the
-LangChain agent decides whether to load selected documents and which job, file,
-and page read tools to call next. Tool inputs bind the URL, folder, and source
-IDs to the request, and application checks enforce URL, path, and read limits.
+return a clarification instead of running tools. When `source_ids` are supplied
+for a `fill`, `create`, or `extract` request, Fillo treats those selected sources
+as required evidence. The agent is instructed to load and read them; a proposal
+is marked `needs_review` if readable pages were not obtained from every selected
+source. That error carries into the browser draft, so the draft cannot become
+approvable until the source evidence is available. For inspect-only requests,
+uploaded sources are read only when the goal asks about them. Tool inputs bind
+the URL, folder, and source IDs to the request, and application checks enforce
+URL, path, and read limits.
+
+Run activity includes `agent_model_turn` entries. `decision=final_answer` means
+the model returned a response without requesting a tool. For requested calls,
+`dispatch_observed` indicates whether a matching tool response appeared in the
+agent trace. This helps distinguish a decision to stop from a requested call
+that was not observed by the tool runner. Model prompt text and tool arguments
+are not included in these entries.
 
 An HTML URL is rendered in a headless browser. Fillo captures up to eight
 overlapping viewport screenshots and OCRs visible content; it also inspects

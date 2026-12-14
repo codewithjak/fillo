@@ -36,6 +36,11 @@ def build_draft_result(
 ) -> AgentDraftResult:
     """Combine model matches and user edits, then revalidate all fill values."""
     errors: list[str] = []
+    errors.extend(
+        error
+        for error in proposal.errors
+        if error.startswith("Readable pages were not obtained from ")
+    )
     targets = {field.field_id: field for field in inspection.fields}
     proposals = {field.field_id: field for field in proposal.fields if field.field_id}
     overrides: dict[str, FieldOverride] = {item.field_id: item for item in request.overrides}
