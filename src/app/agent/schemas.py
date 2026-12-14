@@ -38,15 +38,18 @@ class EvidenceCitationDraft(BaseModel):
 
 
 class FieldProposalDraft(BaseModel):
+    field_id: str | None = Field(default=None, max_length=100)
     field_name: str = Field(min_length=1, max_length=200)
     status: Literal["matched", "no_match", "ambiguous"]
     value: str | None = Field(default=None, max_length=4000)
+    form_value: str | None = Field(default=None, max_length=1000)
+    form_values: list[str] = Field(default_factory=list, max_length=100)
     candidate_values: list[str] = Field(default_factory=list, max_length=20)
     evidence: list[EvidenceCitationDraft] = Field(default_factory=list, max_length=20)
 
 
 class IntakeProposalDraft(BaseModel):
-    fields: list[FieldProposalDraft] = Field(default_factory=list, max_length=100)
+    fields: list[FieldProposalDraft] = Field(default_factory=list, max_length=200)
 
 
 class ProposalEvidence(BaseModel):
@@ -58,25 +61,29 @@ class ProposalEvidence(BaseModel):
     excerpt: str
     method: str | None = None
     confidence: float | None = None
+    screenshot_url: str | None = None
 
 
 class ProposedField(BaseModel):
+    field_id: str | None = None
     field_name: str
     status: Literal["matched", "no_match", "ambiguous"]
     value: str | None = None
+    form_value: str | None = None
+    form_values: list[str] = Field(default_factory=list)
     candidate_values: list[str] = Field(default_factory=list)
     evidence: list[ProposalEvidence] = Field(default_factory=list)
     validation_errors: list[str] = Field(default_factory=list)
 
 
 class IntakeProposal(BaseModel):
-    status: Literal["ready", "no_evidence", "failed"]
+    status: Literal["ready", "needs_review", "no_evidence", "failed"]
     fields: list[ProposedField] = Field(default_factory=list)
     errors: list[str] = Field(default_factory=list)
 
 
 class FormLocator(BaseModel):
-    strategy: Literal["label", "id", "name", "test_id"]
+    strategy: Literal["label", "id", "name", "test_id", "text"]
     value: str
     unique: bool
     control_type: str | None = None
@@ -97,6 +104,7 @@ class InspectedFormField(BaseModel):
     role: str | None = None
     name: str | None = None
     group_name: str | None = None
+    group_id: str | None = None
     required: bool = False
     disabled: bool = False
     read_only: bool = False
@@ -107,9 +115,21 @@ class InspectedFormField(BaseModel):
     locators: list[FormLocator] = Field(default_factory=list)
 
 
+class InspectedSubmitControl(BaseModel):
+    field_id: str
+    label: str | None = None
+    form_index: int
+    method: str
+    action: str | None = None
+    disabled: bool = False
+    locators: list[FormLocator] = Field(default_factory=list)
+
+
 class FormInspection(BaseModel):
     status: Literal["completed", "partial", "no_controls", "not_applicable"]
+    page_url: str | None = None
     fields: list[InspectedFormField] = Field(default_factory=list)
+    submit_controls: list[InspectedSubmitControl] = Field(default_factory=list)
     truncated: bool = False
     embedded_frame_count: int = 0
     notes: list[str] = Field(default_factory=list)

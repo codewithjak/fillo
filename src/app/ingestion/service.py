@@ -42,8 +42,45 @@ def resolve_allowed_source_root(raw_path: str) -> Path:
     return root
 
 
-async def register_source_root(root: Path, schedule_job: Callable[[str, str], None],*,metadata: dict | None = None,) -> dict:
+async def register_source_root(
+    root: Path,
+    schedule_job: Callable[[str, str], None],
+    *,
+    metadata: dict | None = None,
+) -> dict:
     """Create source/file/job records and schedule the existing ingestion worker."""
+    metadata = metadata or {}
+    run_id = metadata.get("agent_run_id")
+    source_role = metadata.get("source_role")
+    if run_id and source_role:
+        existing = await db.sources.find_one({
+            "agent_run_id": run_id,
+            "source_role": source_role,
+        })
+        if existing:
+            if existing.get("deleting"):
+                raise SourcePathError(409, "This source is being deleted; start a new source to scan it again")
+            job_id = existing.get("job_id")
+            job = await db.jobs.find_one({"_id": job_id}) if job_id else None
+            if job and job.get("status") in {"failed", "partial_failure", "incomplete"}:
+                await db.files.update_many(
+                    {"source_id": existing["_id"], "status": {"$in": ["failed", "processing"]}},
+                    {"$set": {"status": "pending"}, "$unset": {"error": ""}},
+                )
+                await db.jobs.update_one(
+                    {"_id": job_id},
+                    {"$set": {"status": "pending"}, "$unset": {"error": "", "finished_at": ""}},
+                )
+                job["status"] = "pending"
+            if job and job.get("status") in {"pending", "running"}:
+                schedule_job(existing["_id"], job_id)
+            return {
+                "source_id": existing["_id"],
+                "job_id": job_id,
+                "total": existing["total"],
+                "status": job.get("status", "failed") if job else "failed",
+            }
+
     files = await asyncio.to_thread(scan_folder, root)
     if not files:
         raise SourcePathError(400, "No files found in this folder")
@@ -52,10 +89,11 @@ async def register_source_root(root: Path, schedule_job: Callable[[str, str], No
     source_id, job_id = uuid.uuid4().hex, uuid.uuid4().hex
     source_record = {
         "_id": source_id,
+        "job_id": job_id,
         "path": str(root),
         "total": len(files),
         "created_at": now,
-        **(metadata or {}),
+        **metadata,
     }
     await db.sources.insert_one(source_record)
     await db.files.bulk_write([

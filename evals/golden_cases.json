@@ -1,0 +1,38 @@
+{
+  "cases": [
+    {
+      "case_id": "job_application_resume",
+      "scenario": "resume values mapped to a job application",
+      "required_text": ["Ada Lovelace", "ada@example.test", "Analytical Engines Ltd"],
+      "expected_fields": [
+        {"field_id": "full_name", "status": "matched", "value": "Ada Lovelace", "evidence": ["Ada Lovelace"]},
+        {"field_id": "email", "status": "matched", "value": "ada@example.test", "evidence": ["ada@example.test"]},
+        {"field_id": "current_employer", "status": "matched", "value": "Analytical Engines Ltd", "evidence": ["Analytical Engines Ltd"]},
+        {"field_id": "work_authorization", "status": "no_match", "value": null, "evidence": []}
+      ]
+    },
+    {
+      "case_id": "receipt_erp_record",
+      "scenario": "receipt values mapped to an ERP expense record",
+      "required_text": ["Northstar Office Supply", "Invoice 8042", "Total: $128.40"],
+      "expected_fields": [
+        {"field_id": "vendor", "status": "matched", "value": "Northstar Office Supply", "evidence": ["Northstar Office Supply"]},
+        {"field_id": "invoice_number", "status": "matched", "value": "8042", "evidence": ["Invoice 8042"]},
+        {"field_id": "total", "status": "matched", "value": "$128.40", "evidence": ["Total: $128.40"]},
+        {"field_id": "purchase_order", "status": "no_match", "value": null, "evidence": []}
+      ]
+    },
+    {
+      "case_id": "chat_sales_record",
+      "scenario": "chat transcript mapped to a sales record",
+      "required_text": ["Mina Shah", "two replacement filters", "deliver to 19 Cedar Road"],
+      "expected_fields": [
+        {"field_id": "customer_name", "status": "matched", "value": "Mina Shah", "evidence": ["Mina Shah"]},
+        {"field_id": "product", "status": "matched", "value": "replacement filters", "evidence": ["two replacement filters"]},
+        {"field_id": "quantity", "status": "matched", "value": "2", "evidence": ["two replacement filters"]},
+        {"field_id": "delivery_address", "status": "matched", "value": "19 Cedar Road", "evidence": ["deliver to 19 Cedar Road"]},
+        {"field_id": "unit_price", "status": "ambiguous", "value": null, "evidence": []}
+      ]
+    }
+  ]
+}

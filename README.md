@@ -1,53 +1,42 @@
-# fillo
+# Fillo
 
-Fillo scans configured local folders, extracts text from supported documents, and
-provides authenticated API endpoints for tracking ingestion jobs and reading the
-extracted pages.
-
-The initial LangChain intake agent can also inspect a user-provided public link.
-It renders HTML pages in a headless browser, OCRs visible screenshots, and
-queues supported linked documents through the existing ingestion worker. It
-uses the URL and selected-folder evidence to evaluate the user's goal and
-propose matches; it does not fill or submit forms.
+Fillo extracts information from uploaded or selected documents and public
+webpages, proposes evidence-backed values for inspected form controls, and can
+prepare and submit a browser form after a person approves the exact draft.
+The goal-directed workflow and chatbot API are documented in
+[`src/app/agentic/README.md`](src/app/agentic/README.md).
+The step-by-step Postman and cURL guide is in
+[`docs/postman-complete-agent-flow.md`](docs/postman-complete-agent-flow.md).
 
 ## Requirements
 
 - Python 3.12 or newer
 - MongoDB
-- Playwright Chromium for rendering web pages
-- Tesseract OCR for scanned PDFs and images when `OCR_ENGINE=tesseract`
+- Playwright Chromium for rendered-page OCR, draft screenshots, and supported
+  browser submissions
+- Tesseract when `OCR_ENGINE=tesseract`
 - `uv` to install and run the project
 
-The current readers support PDF, JPG/JPEG, PNG, HEIC, DOCX, and TXT. Other file
-types are listed as skipped. OCR uses local Tesseract by default. Setting
-`OCR_ENGINE=claude` sends scanned page images to the Anthropic API and also
-requires `ANTHROPIC_API_KEY`.
+Readers support PDF, JPG/JPEG, PNG, HEIC, DOCX, and TXT. Other document types
+are reported as unsupported or skipped. OCR uses local Tesseract by default;
+`OCR_ENGINE=claude` sends scanned page images to Anthropic.
 
-## Configuration
+## Configure and run
 
-Copy `.env.example` to `.env` and set:
+Copy `.env.example` to `.env` and configure:
 
-- `MONGO_URI`: MongoDB connection string.
-- `PORT`: local HTTP port.
-- `DB`: MongoDB database name.
-- `API_KEY`: a long random secret required by every API endpoint. Send it in the
-  `X-API-Key` request header.
-- `ALLOWED_SOURCE_ROOTS`: a JSON array of absolute directories the service may
-  scan. The requested folder must be one of these directories or a child of one.
-- `OCR_ENGINE` and `OCR_LANG`: optional Tesseract settings. Set
-  `OCR_ENGINE=claude` and `ANTHROPIC_API_KEY` to use Claude Vision OCR.
-- `ANTHROPIC_API_KEY`: required by the intake agent; also required for Claude
-  Vision OCR when selected.
-- `AGENT_MODEL`: optional Anthropic model name for LangChain (defaults to
-  `claude-sonnet-5`).
-- `REMOTE_SOURCE_ROOT`: local managed directory for downloaded linked
-  documents (defaults to `./data/remote-sources`).
+- `MONGO_URI`, `DB`, and `PORT` for MongoDB and the HTTP server.
+- `API_KEY`: a long random key sent in the `X-API-Key` header.
+- `ANTHROPIC_API_KEY` and `AGENT_MODEL`, or `AGENT_PROVIDER=ollama` with the
+  relevant Ollama settings.
+- `ALLOWED_SOURCE_ROOTS`: JSON array of absolute folders allowed for local
+  folder scans. Hosted chatbots should upload files instead of sending client
+  machine paths.
+- `OCR_ENGINE`, `OCR_LANG`, and, for Claude Vision, `OCR_MODEL`.
+- `UPLOAD_ROOT` and `REMOTE_SOURCE_ROOT` for managed upload and linked-file
+  storage.
 
-Fillo binds to `127.0.0.1` when started with its command. Keep it on a trusted
-machine; use an authenticated, TLS protected deployment if you intentionally
-expose it over a network.
-
-## Run
+Then install dependencies, install Chromium, and start Fillo:
 
 ```sh
 uv sync
@@ -55,86 +44,69 @@ uv run playwright install chromium
 uv run fillo
 ```
 
-The API documentation is available at `http://127.0.0.1:<PORT>/docs`.
-Export the configured key for the example commands, replacing the value with
-the same secret used for `API_KEY` in `.env`:
+The API docs are served at `http://127.0.0.1:<PORT>/docs`. The default server
+binds to localhost. A deployment exposed to a network needs TLS and a trusted
+API-key boundary. Each deployment currently has one shared API key and no
+tenant or end-user ownership model.
+
+Export the configured key for the examples below:
 
 ```sh
-export FILLO_API_KEY='replace-with-a-long-random-secret'
+export FILLO_API_KEY='replace-with-the-value-from-.env'
 ```
 
-## Ingestion API
+## Chatbot flow
 
-Create a source by giving the service an absolute folder path on the service's
-machine:
+1. Upload each user-selected document with
+   `POST /api/v1/sources/uploads?filename=resume.pdf`, sending the raw bytes as
+   the body. The response contains `source_id` and `job_id`.
+2. Start `POST /api/v1/agent/runs` with the destination/source URL, the user's
+   goal, selected `source_ids`, and an optional idempotency key.
+3. Poll `GET /api/v1/agent/runs/{run_id}`. Fillo returns the goal plan, tool
+   activity, form inspection, and evidence-backed proposal.
+4. Create a validated, non-submitted form draft with
+   `POST /api/v1/agent/runs/{run_id}/draft`.
+5. Show the user every proposed value, its evidence, validation status, and the
+   draft screenshot. Require approval for the exact returned revision.
+6. Call `POST /api/v1/agent/runs/{run_id}/approve`, then
+   `POST /api/v1/agent/runs/{run_id}/execute`. Poll the run for confirmation or
+   an `unconfirmed` result.
+
+Use `POST /api/v1/agent/runs/{run_id}/resume` for failed or interrupted intake,
+`GET /api/v1/agent/runs?limit=25` to list recent run summaries, and the DELETE
+endpoints to remove run results or source data. The full request examples,
+status meanings, tool/model responsibilities, and limits are in the
+[agent workflow guide](src/app/agentic/README.md).
+
+`POST /api/v1/agent/intake` remains as a synchronous compatibility endpoint;
+it now persists its run too. New chatbot clients should use `/runs` and poll.
+
+## Existing ingestion API
+
+For a local installation, `POST /api/v1/sources` can scan a directory on the
+Fillo host. The folder must be inside `ALLOWED_SOURCE_ROOTS`:
 
 ```sh
-curl -X POST "http://127.0.0.1:8000/api/v1/sources" \
+curl -X POST 'http://127.0.0.1:8000/api/v1/sources' \
   -H "X-API-Key: $FILLO_API_KEY" \
-  -H "Content-Type: application/json" \
+  -H 'Content-Type: application/json' \
   -d '{"path":"/home/user/documents/application"}'
 ```
 
-The response contains `source_id` and `job_id`. Poll the job:
+Poll `GET /api/v1/jobs/{job_id}`, list files with
+`GET /api/v1/sources/{source_id}/files`, and read extracted pages from
+`GET /api/v1/sources/{source_id}/pages?rel_path=...`. Pending jobs and agent
+runs are recovered when the service starts. Run one Fillo server process per
+database; current job scheduling is in-process, while run state and results
+are persisted in MongoDB.
+
+## Tests
 
 ```sh
-curl "http://127.0.0.1:8000/api/v1/jobs/<job_id>" \
-  -H "X-API-Key: $FILLO_API_KEY"
+PYTHONPATH=src .venv/bin/python -m unittest discover -s tests -v
 ```
 
-Job status is `pending`, `running`, `completed`, `partial_failure`, `failed`, or
-`incomplete`. Per-file counts are returned in the `files` object.
-
-List files, optionally filtering by status:
-
-```sh
-curl "http://127.0.0.1:8000/api/v1/sources/<source_id>/files?status=done" \
-  -H "X-API-Key: $FILLO_API_KEY"
-```
-
-Read extracted pages by the file's `rel_path` from that listing:
-
-```sh
-curl --get "http://127.0.0.1:8000/api/v1/sources/<source_id>/pages" \
-  --data-urlencode "rel_path=application/cnic.jpg" \
-  -H "X-API-Key: $FILLO_API_KEY"
-```
-
-Jobs are stored in MongoDB and pending or interrupted jobs are resumed when the
-service starts. Run one Fillo server process against a database at a time.
-
-## Agentic intake
-
-Give the intake agent a public web page or supported document link.
-For an HTML link, Fillo renders the page in Playwright, captures up to eight
-overlapping viewport screenshots, and OCRs the visible content. For a supported
-document or image link, Fillo downloads the resource into `REMOTE_SOURCE_ROOT`
-and queues the existing reader/OCR worker. You can also provide an allowed
-local folder for scanning; the LLM evaluates the URL and extracted file
-evidence against the request goal.
-
-```sh
-curl -X POST "http://127.0.0.1:8000/api/v1/agent/intake" \
-  -H "X-API-Key: $FILLO_API_KEY" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "url":"https://example.org/purchase-order.pdf",
-    "goal":"Inspect this purchase order and report what Fillo could read",
-    "source_path":"/home/user/documents/application"
-  }'
-```
-
-`source_path` is optional and must be inside `ALLOWED_SOURCE_ROOTS`. Application
-orchestration invokes the LangChain tools to inspect the link, start scans,
-check job status, list files, and read extracted pages. The response includes
-the agent's evaluation and a tool activity list. Link and browser subresource
-fetching is limited to public HTTP(S) hosts on standard ports, bounded redirects,
-requests, screenshots, and download sizes. OCR text is sent to the configured
-agent/OCR providers. Fillo does not configure LangSmith tracing. Downloaded
-documents remain under `REMOTE_SOURCE_ROOT`, and extracted pages remain in
-MongoDB; delete/retention controls are a later phase.
-
-This is an intake-only agent: pages requiring sign-in, blocked requests, or
-POST-based loading may not expose all content. The agent never fills or submits
-a form in this phase. Install the Playwright browser after syncing dependencies:
-`uv run playwright install chromium`.
+Browser unit tests use a local in-memory form and do not submit to a real
+destination. They skip when the runtime cannot launch Chromium.
+The synthetic extraction/matching evaluation fixtures and scorer are in
+[`evals/`](evals/README.md); they are a starter set, not a production benchmark.

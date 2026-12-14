@@ -10,6 +10,7 @@ from urllib.parse import SplitResult, urljoin, urlsplit
 
 
 MAX_DOWNLOAD_BYTES = 20 * 1024 * 1024
+MAX_RESPONSE_BYTES = 20 * 1024 * 1024
 MAX_REDIRECTS = 4
 REQUEST_TIMEOUT_SECONDS = 12
 SUPPORTED_SUFFIXES = {".pdf", ".jpg", ".jpeg", ".png", ".heic", ".docx", ".txt"}
@@ -161,6 +162,58 @@ def fetch_public_url(
     raise ValueError("The link could not be fetched")
 
 
+def forward_public_request(
+    method: str,
+    url: str,
+    *,
+    headers: dict[str, str] | None = None,
+    body: bytes | None = None,
+    max_response_bytes: int = MAX_RESPONSE_BYTES,
+) -> tuple[int, dict[str, str], bytes]:
+    """Forward one bounded public HTTP request using a DNS-pinned connection."""
+    if method.upper() not in {"GET", "POST"}:
+        raise ValueError("Only GET and POST are supported for approved form execution")
+    parts, ip, port = _validate_target(url)
+    host = parts.hostname
+    if host is None:
+        raise ValueError("The link has no host")
+    connection: http.client.HTTPConnection
+    if parts.scheme.lower() == "https":
+        connection = _PinnedHTTPSConnection(host, port, ip)
+    else:
+        connection = _PinnedHTTPConnection(host, port, ip)
+    path = parts.path or "/"
+    if parts.query:
+        path = f"{path}?{parts.query}"
+    safe_headers = {
+        key: value
+        for key, value in (headers or {}).items()
+        if key.lower() in {
+            "accept", "content-type", "cookie", "origin", "referer", "user-agent",
+            "x-requested-with",
+        }
+    }
+    safe_headers.update({
+        "Host": parts.netloc,
+        "Accept-Encoding": "identity",
+        "Connection": "close",
+    })
+    try:
+        connection.request(method.upper(), path, body=body, headers=safe_headers)
+        response = connection.getresponse()
+        content = response.read(max_response_bytes + 1)
+        if len(content) > max_response_bytes:
+            raise ValueError("The destination response exceeds the configured size limit")
+        response_headers = {
+            key.lower(): value
+            for key, value in response.getheaders()
+            if key.lower() in {"content-type", "location", "set-cookie", "cache-control"}
+        }
+        return response.status, response_headers, content
+    finally:
+        connection.close()
+
+
 MAX_WEB_PAGE_SCREENSHOTS = 8
 MAX_WEB_PAGE_REQUESTS = 60
 MAX_WEB_PAGE_BYTES = 40 * 1024 * 1024
@@ -176,8 +229,8 @@ _FORM_CONTROL_INSPECTION_SCRIPT = r"""limits => {
             style.visibility !== "collapse";
     };
     const controls = Array.from(document.querySelectorAll(
-        'input, select, textarea, [contenteditable="true"], [role="textbox"], '
-        '[role="combobox"], [role="checkbox"], [role="radio"], '
+        'input, select, textarea, [contenteditable="true"], [role="textbox"], ' +
+        '[role="combobox"], [role="checkbox"], [role="radio"], ' +
         '[role="listbox"], [role="spinbutton"]'
     )).filter(element => {
         if (!visible(element)) return false;
@@ -185,6 +238,14 @@ _FORM_CONTROL_INSPECTION_SCRIPT = r"""limits => {
         if (element.tagName === "INPUT" &&
             ["button", "submit", "reset", "image"].includes(element.type.toLowerCase())) return false;
         return true;
+    });
+    const submitControls = Array.from(document.querySelectorAll(
+        'button[type="submit"], button:not([type]), input[type="submit"], input[type="image"]'
+    )).filter(element => {
+        const style = window.getComputedStyle(element);
+        return Boolean(element.getClientRects().length) &&
+            style.display !== "none" && style.visibility !== "hidden" &&
+            style.visibility !== "collapse";
     });
     const accessibleLabel = element => {
         const labelledBy = normalize((element.getAttribute("aria-labelledby") || "")
@@ -234,27 +295,49 @@ _FORM_CONTROL_INSPECTION_SCRIPT = r"""limits => {
                 constraints[attribute] = element.getAttribute(attribute).slice(0, 500);
             }
         }
+        if ("multiple" in element) {
+            constraints.multiple = String(Boolean(element.multiple));
+        }
+        if (
+            element.hasAttribute("value") &&
+            !element.hasAttribute("min") &&
+            !element.hasAttribute("aria-valuemin")
+        ) {
+            constraints.step_base_unavailable = "true";
+        }
+        const selectOptions = tag === "select" ? Array.from(element.options) : [];
+        const ariaOptions = ["combobox", "listbox"].includes(role)
+            ? Array.from(element.querySelectorAll('[role="option"]')) : [];
         const options = tag === "select"
-            ? Array.from(element.options).slice(0, limits.max_options).map(option => ({
+            ? selectOptions.slice(0, limits.max_options).map(option => ({
                 label: normalize(option.label || option.textContent).slice(0, 200),
                 value: option.value.slice(0, 200),
                 disabled: option.disabled || Boolean(option.parentElement?.disabled),
             }))
             : ["combobox", "listbox"].includes(role)
-                ? Array.from(element.querySelectorAll('[role="option"]')).slice(0, limits.max_options).map(option => ({
+                ? ariaOptions.slice(0, limits.max_options).map(option => ({
                     label: normalize(option.innerText || option.textContent).slice(0, 200),
                     value: (option.getAttribute("data-value") || option.getAttribute("value") || "").slice(0, 200),
                     disabled: option.getAttribute("aria-disabled") === "true",
                 }))
             : ["radio", "checkbox"].includes(type)
-                ? [{label: label || "", value: (element.getAttribute("value") || "on").slice(0, 200),
+                ? [{label: label || "", value: (element.hasAttribute("value")
+                    ? element.getAttribute("value") : "on").slice(0, 200),
                     disabled: element.matches(":disabled")}]
                 : [];
         const options_truncated = tag === "select"
-            ? element.options.length > limits.max_options
+            ? selectOptions.length > limits.max_options ||
+                selectOptions.slice(0, limits.max_options).some(option =>
+                    normalize(option.label || option.textContent).length > 200 || option.value.length > 200)
             : ["combobox", "listbox"].includes(role)
-                ? element.querySelectorAll('[role="option"]').length > limits.max_options
-                : false;
+                ? ariaOptions.length > limits.max_options ||
+                    ariaOptions.slice(0, limits.max_options).some(option =>
+                        normalize(option.innerText || option.textContent).length > 200 ||
+                        (option.getAttribute("data-value") || option.getAttribute("value") || "").length > 200)
+                : ["radio", "checkbox"].includes(type)
+                    ? (element.hasAttribute("value")
+                        ? element.getAttribute("value") : "on").length > 200 || label.length > 200
+                    : false;
         return {
             _key: key,
             label,
@@ -264,6 +347,8 @@ _FORM_CONTROL_INSPECTION_SCRIPT = r"""limits => {
             role,
             name,
             group_name: ["radio", "checkbox"].includes(type) ? name : null,
+            group_id: ["radio", "checkbox"].includes(type) && name
+                ? `${formIndex}|${type}|${name}` : null,
             required: Boolean(element.required) || element.getAttribute("aria-required") === "true",
             disabled: element.matches(":disabled") || element.getAttribute("aria-disabled") === "true",
             read_only: Boolean(element.readOnly) || element.getAttribute("aria-readonly") === "true",
@@ -289,6 +374,14 @@ _FORM_CONTROL_INSPECTION_SCRIPT = r"""limits => {
     for (const element of document.querySelectorAll("[data-testid]")) {
         const value = element.getAttribute("data-testid");
         testIdCounts.set(value, (testIdCounts.get(value) || 0) + 1);
+    }
+    const submitLabels = submitControls.map(element => normalize(
+        element.getAttribute("aria-label") || element.innerText ||
+        element.value || element.getAttribute("title") || ""
+    ).slice(0, 300));
+    const submitLabelCounts = new Map();
+    for (const label of submitLabels) {
+        if (label) submitLabelCounts.set(label, (submitLabelCounts.get(label) || 0) + 1);
     }
     const nameCounts = new Map();
     for (const element of document.querySelectorAll("[name]")) {
@@ -318,8 +411,46 @@ _FORM_CONTROL_INSPECTION_SCRIPT = r"""limits => {
         const {_key, _id, _test_id, _index, ...publicField} = field;
         return {...publicField, _inspection_key: _key, locators};
     });
+    const submit_controls = submitControls.map((element, index) => {
+        const tag = element.tagName.toLowerCase();
+        const type = tag === "input" ? element.type.toLowerCase() :
+            (element.getAttribute("type") || "submit").toLowerCase();
+        const label = submitLabels[index] || null;
+        const id = (element.id || "").slice(0, 200);
+        const name = (element.getAttribute("name") || "").slice(0, 200);
+        const testId = (element.getAttribute("data-testid") || "").slice(0, 200);
+        const formIndex = element.form ? Array.from(document.forms).indexOf(element.form) : -1;
+        const identity = id ? "id:" + id : name ? "name:" + name + "|label:" + (label || "") :
+            "label:" + (label || "") + "|index:" + index;
+        const locators = [];
+        if (label && submitLabelCounts.get(label) === 1) locators.push({
+            strategy: "text", value: label, unique: true, control_type: "submit",
+        });
+        if (testId) locators.push({
+            strategy: "test_id", value: testId,
+            unique: testIdCounts.get(testId) === 1, control_type: "submit",
+        });
+        if (id) locators.push({
+            strategy: "id", value: id,
+            unique: idCounts.get(id) === 1, control_type: "submit",
+        });
+        if (name) locators.push({
+            strategy: "name", value: name,
+            unique: nameCounts.get(name) === 1, control_type: "submit",
+        });
+        return {
+            _submit_key: [formIndex, type, identity].join("|"),
+            label,
+            form_index: formIndex,
+            method: (element.form?.method || "get").toUpperCase(),
+            action: element.form?.action || null,
+            disabled: element.matches(":disabled") || element.getAttribute("aria-disabled") === "true",
+            locators,
+        };
+    });
     return {
         fields,
+        submit_controls,
         truncated: described.length > limits.max_controls ||
             fields.some(field => field.options_truncated),
     };
@@ -444,6 +575,7 @@ async def capture_public_page(
 
             screenshots: list[PageScreenshot] = []
             inspected_fields: dict[str, dict] = {}
+            inspected_submit_controls: dict[str, dict] = {}
             controls_truncated = False
             inspection_failed = False
             reached_bottom = False
@@ -465,6 +597,9 @@ async def capture_public_page(
                             inspected_fields[inspection_key] = field
                         else:
                             controls_truncated = True
+                    for submit_control in snapshot["submit_controls"]:
+                        submit_key = submit_control.pop("_submit_key")
+                        inspected_submit_controls[submit_key] = submit_control
                 except Exception:
                     inspection_failed = True
 
@@ -512,14 +647,19 @@ async def capture_public_page(
                 notes.append("Controls inside embedded frames were not inspected.")
             if controls_truncated:
                 notes.append(
-                    f"Inspection was limited to {MAX_WEB_PAGE_FORM_CONTROLS} controls "
-                    f"and {MAX_WEB_PAGE_FORM_OPTIONS} options per control."
+                    f"Some controls or option lists were truncated: up to "
+                    f"{MAX_WEB_PAGE_FORM_CONTROLS} controls and {MAX_WEB_PAGE_FORM_OPTIONS} "
+                    "options per control are retained; option labels and values are capped at 200 characters."
                 )
             if inspection_failed:
                 notes.append("DOM inspection failed for one or more page viewports; OCR results remain available.")
             fields = [
                 {"field_id": f"web-field-{index}", **field}
                 for index, field in enumerate(inspected_fields.values(), start=1)
+            ]
+            submit_controls = [
+                {"field_id": f"web-submit-{index}", **control}
+                for index, control in enumerate(inspected_submit_controls.values(), start=1)
             ]
             inspection_partial = (
                 embedded_frame_count > 0
@@ -534,6 +674,7 @@ async def capture_public_page(
                     else "completed" if fields else "no_controls"
                 ),
                 "fields": fields,
+                "submit_controls": submit_controls,
                 "truncated": controls_truncated or not reached_bottom,
                 "embedded_frame_count": embedded_frame_count,
                 "notes": notes,

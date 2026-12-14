@@ -17,6 +17,7 @@ class Settings(BaseSettings):
     anthropic_api_key: str | None = None
     agent_model: str = "claude-sonnet-5"
     remote_source_root: Path = Path("data/remote-sources")
+    upload_root: Path = Path("data/uploads")
 
     # --- agent model switching ---
     agent_provider: Literal["anthropic", "ollama"] = "anthropic"
